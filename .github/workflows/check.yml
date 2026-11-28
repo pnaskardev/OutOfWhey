@@ -1,0 +1,32 @@
+name: Check one Product
+
+# Proves the Check works from a GitHub Actions runner (#2).
+on:
+  workflow_dispatch:
+    inputs:
+      product_url:
+        description: Amul Shop Product page URL
+        default: https://shop.amul.com/en/product/amul-kool-protein-milkshake-or-vanilla-180-ml-or-pack-of-8
+  pull_request:
+    paths: [check.py, requirements.txt, .github/workflows/check.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m unittest -v test_check
+      - name: Check
+        env:
+          PRODUCT_URL: ${{ inputs.product_url || 'https://shop.amul.com/en/product/amul-kool-protein-milkshake-or-vanilla-180-ml-or-pack-of-8' }}
+        run: python check.py "$PRODUCT_URL"

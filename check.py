@@ -2,11 +2,10 @@
 
 See docs/adr/0001-browser-check-reads-shop-api-responses.md for why this drives a browser.
 
-Usage: PINCODE=<pincode> python check.py <product page url>
+Usage: python check.py <product page url>
 """
 
 import json
-import os
 import sys
 from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
@@ -15,6 +14,8 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, Playwright, sync_playwright
 
 SHOP_URL = "https://shop.amul.com/en/browse/protein"
+# ponytail: one hardcoded Delivery Pincode; make it configurable when other people use this.
+DELIVERY_PINCODE = "560047"
 TIMEOUT_MS = 30_000
 
 
@@ -61,6 +62,14 @@ def stock_from_body(body: dict) -> Stock:
     return Stock(name=name, in_stock=bool(product["available"]))
 
 
+def _seen(page: Page) -> str:
+    """What the browser is showing, e.g. Cloudflare's 'Just a moment...' challenge."""
+    try:
+        return f"page title {page.title()!r}"
+    except PlaywrightError:
+        return "page title unavailable"
+
+
 def _is_set_preferences(response) -> bool:
     return urlsplit(response.url).path.endswith("/setPreferences")
 
@@ -68,15 +77,29 @@ def _is_set_preferences(response) -> bool:
 def open_shop(playwright: Playwright, pincode: str) -> Page:
     """Open a browser session with the Delivery Pincode applied, as a visitor would."""
     page = playwright.chromium.launch().new_page()
-    page.goto(SHOP_URL, wait_until="domcontentloaded", timeout=TIMEOUT_MS)
-    page.locator("#search").fill(pincode, timeout=TIMEOUT_MS)
+    nav = None
+    try:
+        nav = page.goto(SHOP_URL, wait_until="domcontentloaded", timeout=TIMEOUT_MS)
+        page.locator("#search").fill(pincode, timeout=TIMEOUT_MS)
+    except PlaywrightError as e:
+        status = f"HTTP {nav.status}" if nav else "no response"
+        raise CheckFailed(f"Amul Shop did not load ({status}, {_seen(page)})") from e
     suggestion = page.locator(".searchitem-name").first
     try:
         suggestion.wait_for(timeout=TIMEOUT_MS)
     except PlaywrightError as e:
         raise CheckFailed("Delivery Pincode not recognised by the Amul Shop") from e
-    with page.expect_response(_is_set_preferences, timeout=TIMEOUT_MS) as pref:
-        suggestion.click()
+    # The shop reloads itself ~1 s after the pincode is set. Navigating before that reload
+    # finishes aborts with ERR_ABORTED, so wait for the reload's load event.
+    try:
+        with (
+            page.expect_event("load", timeout=TIMEOUT_MS),
+            page.expect_response(_is_set_preferences, timeout=TIMEOUT_MS) as pref,
+        ):
+            suggestion.click()
+    except PlaywrightError as e:
+        seen = _seen(page)
+        raise CheckFailed(f"Shop did not reload after setting the Delivery Pincode ({seen})") from e
     if not pref.value.ok:
         raise CheckFailed(f"Setting the Delivery Pincode failed: HTTP {pref.value.status}")
     return page
@@ -96,7 +119,7 @@ def check(page: Page, product_url: str) -> Stock:
         if nav is not None and nav.status >= 400:
             raise CheckFailed(f"Product page returned HTTP {nav.status}") from e
         first_line = e.message.splitlines()[0]
-        raise CheckFailed(f"No Product data received from the shop: {first_line}") from e
+        raise CheckFailed(f"No Product data received ({_seen(page)}): {first_line}") from e
     if nav is not None and nav.status >= 400:
         raise CheckFailed(f"Product page returned HTTP {nav.status}")
     if not resp.value.ok:
@@ -105,7 +128,7 @@ def check(page: Page, product_url: str) -> Stock:
 
 
 def main() -> int:
-    if len(sys.argv) != 2 or not os.environ.get("PINCODE"):
+    if len(sys.argv) != 2:
         print(__doc__.strip().splitlines()[-1], file=sys.stderr)
         return 2
     try:
@@ -115,7 +138,7 @@ def main() -> int:
         return 2
     with sync_playwright() as p:
         try:
-            stock = check(open_shop(p, os.environ["PINCODE"]), sys.argv[1])
+            stock = check(open_shop(p, DELIVERY_PINCODE), sys.argv[1])
         except CheckFailed as e:
             print(f"Failed Check: {e}")
             return 1

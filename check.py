@@ -89,12 +89,19 @@ def open_shop(playwright: Playwright, pincode: str) -> Page:
         suggestion.wait_for(timeout=TIMEOUT_MS)
     except PlaywrightError as e:
         raise CheckFailed("Delivery Pincode not recognised by the Amul Shop") from e
-    with page.expect_response(_is_set_preferences, timeout=TIMEOUT_MS) as pref:
-        suggestion.click()
+    # The shop reloads itself ~1 s after the pincode is set. Navigating before that reload
+    # finishes aborts with ERR_ABORTED, so wait for the reload's load event.
+    try:
+        with (
+            page.expect_event("load", timeout=TIMEOUT_MS),
+            page.expect_response(_is_set_preferences, timeout=TIMEOUT_MS) as pref,
+        ):
+            suggestion.click()
+    except PlaywrightError as e:
+        seen = _seen(page)
+        raise CheckFailed(f"Shop did not reload after setting the Delivery Pincode ({seen})") from e
     if not pref.value.ok:
         raise CheckFailed(f"Setting the Delivery Pincode failed: HTTP {pref.value.status}")
-    # The shop reloads itself after the pincode is set; navigating mid-reload aborts (ERR_ABORTED).
-    page.wait_for_load_state("networkidle", timeout=TIMEOUT_MS)
     return page
 
 
